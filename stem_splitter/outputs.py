@@ -148,14 +148,14 @@ def _unique_dir(base: Path) -> Path:
     raise RuntimeError("Troppe cartelle con lo stesso nome")
 
 
-def export_stems(outputs: dict[str, Path], dest_root: Path, song: str) -> Path:
+def export_stems(outputs: dict[str, Path], dest_root: Path, song: str, suffix: str = "") -> Path:
     """Copia gli stem in una nuova sottocartella della destinazione (mai sovrascrivendo)."""
     dest_root = validate_output_dir(str(dest_root))
     base = safe_name(Path(song.replace("\\", "/")).stem)
-    folder = _unique_dir(dest_root / f"{base} - {APP_NAME}")
+    folder = _unique_dir(dest_root / f"{safe_name(base + suffix)} - {APP_NAME}")
     folder.mkdir()
     for name, src in outputs.items():
-        shutil.copy2(src, folder / f"{base} - {name}{src.suffix}")
+        shutil.copy2(src, folder / f"{base} - {src.name}")
     return folder
 
 

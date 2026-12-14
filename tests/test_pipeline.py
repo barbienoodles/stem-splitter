@@ -1,6 +1,7 @@
 """Test end-to-end con un HTDemucs piccolo a pesi casuali (nessun download richiesto)."""
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -990,3 +991,202 @@ def test_pitch_tempo_out_of_range(song, tmp_path, kw):
 
     with pytest.raises(ValueError):
         Boom("cpu").separate(song, tmp_path, **kw)
+
+
+# --- Tonalità e velocità: caricamento unico, preascolto, lavori, CLI ---------------------
+
+
+def _upload(client, song, name="My Song.mp3"):
+    with open(song, "rb") as f:
+        return client.post("/api/uploads", files={"file": (name, f, "audio/mpeg")})
+
+
+def _wav_info(content: bytes):
+    import io
+    import wave
+
+    with wave.open(io.BytesIO(content)) as w:
+        return w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+
+
+def done_files(work, job_id):
+    return sorted((work / job_id / "stems").glob("*.wav"))
+
+
+def test_upload_preview_and_job_with_pitch_tempo(song, tmp_path):
+    work = tmp_path / "jobs"
+    from stem_splitter.server import create_app
+
+    client = _local_client(create_app(FakeSeparator("cpu"), work), headers={"X-Stem-Splitter": "1"})
+    r = _upload(client, song)
+    assert r.status_code == 200, r.text
+    up = r.json()
+    assert re.fullmatch(r"up-[0-9a-f]{12}", up["id"]) and up["filename"] == "My Song.mp3"
+    assert abs(up["duration"] - 6.0) < 0.2
+    pv = client.get(f"/api/uploads/{up['id']}/preview")
+    assert pv.status_code == 200
+    ch, width, rate, frames = _wav_info(pv.content)
+    assert (ch, width, rate) == (2, 2, 44100) and abs(frames / rate - up["duration"]) < 0.01
+
+    r = client.post("/api/jobs", data={"upload_id": up["id"], "stem": "vocals", "pitch": "2", "tempo": "0.9", "save_to_folder": "true"})
+    assert r.status_code == 200, r.text
+    job = r.json()
+    assert job["pitch"] == 2 and job["tempo"] == 0.9
+    done = _wait(client, job["id"]).json()
+    assert done["status"] == "done", done
+    assert [s["name"] for s in done["stems"]] == ["vocals", "instrumental"]
+    assert [p.name for p in done_files(work, job["id"])] == ["instrumental (+2 st, 90%).wav", "vocals (+2 st, 90%).wav"]
+    # nomi di download e zip seguono lo stesso suffisso
+    assert "My%20Song%20-%20vocals%20%28%2B2%20st%2C%2090%25%29.wav" in \
+        client.get(done["stems"][0]["url"]).headers["content-disposition"]
+    cd = client.get(f"/api/jobs/{job['id']}/zip").headers["content-disposition"]
+    assert "%28%2B2%20st%2C%2090%25%29" in cd and "stems.zip" in cd
+    # cartella di destinazione col suffisso
+    assert done["export_dir"] and "(+2 st, 90%)" in Path(done["export_dir"]).name
+    # l'upload è consumato: secondo uso 404, nessuna cartella orfana
+    r = client.post("/api/jobs", data={"upload_id": up["id"]})
+    assert r.status_code == 404
+    assert client.get(f"/api/uploads/{up['id']}/preview").status_code == 404
+    assert [p.name for p in work.iterdir() if p.name.startswith("up-")] == []
+
+
+def test_default_settings_keep_default_names(song, tmp_path):
+    client = _app_client(tmp_path)
+    up = _upload(client, song).json()
+    job = client.post("/api/jobs", data={"upload_id": up["id"], "stem": "vocals", "save_to_folder": "true"}).json()
+    done = _wait(client, job["id"]).json()
+    assert [s["name"] for s in done["stems"]] == ["vocals", "instrumental"]
+    assert done["pitch"] == 0 and done["tempo"] == 1.0
+    assert "stems.zip" in client.get(f"/api/jobs/{job['id']}/zip").headers["content-disposition"]
+    assert Path(done["export_dir"]).name.endswith(" - Banana Split") and "%" not in Path(done["export_dir"]).name
+
+
+def test_upload_errors(song, tmp_path):
+    client = _app_client(tmp_path)
+    unknown = "up-" + "0" * 12
+    assert client.post("/api/jobs", data={"upload_id": unknown}).status_code == 404
+    assert client.get(f"/api/uploads/{unknown}/preview").status_code == 404
+    assert client.delete(f"/api/uploads/{unknown}").status_code == 404
+    for bad in ("..", "up-../..", "up-ABCDEF012345", "up-123", "../etc"):
+        assert client.get(f"/api/uploads/{bad}/preview").status_code == 404
+        assert client.post("/api/jobs", data={"upload_id": bad}).status_code in (404, 422)
+    up = _upload(client, song).json()
+    # file e upload_id insieme, o nessuno dei due
+    with open(song, "rb") as f:
+        r = client.post("/api/jobs", files={"file": ("a.mp3", f)}, data={"upload_id": up["id"]})
+    assert r.status_code == 400
+    assert client.post("/api/jobs", data={"stem": "vocals"}).status_code == 400
+    # parametri non validi non consumano l'upload
+    for data in ({"pitch": "13"}, {"pitch": "-13"}, {"tempo": "2"}, {"tempo": "0.4"}, {"tempo": "nan"}):
+        assert client.post("/api/jobs", data={"upload_id": up["id"], **data}).status_code == 400, data
+    with open(song, "rb") as f:
+        assert client.post("/api/jobs", files={"file": ("a.mp3", f)}, data={"pitch": "13"}).status_code == 400
+    assert client.get(f"/api/uploads/{up['id']}/preview").status_code == 200
+    assert client.delete(f"/api/uploads/{up['id']}").status_code == 200
+    assert client.get(f"/api/uploads/{up['id']}/preview").status_code == 404
+    assert not any(p.name.startswith("up-") for p in (tmp_path / "jobs").iterdir())
+    # file non audio rifiutato e ripulito
+    r = client.post("/api/uploads", files={"file": ("x.mp3", b"not audio")})
+    assert r.status_code == 400
+    assert not any(p.name.startswith("up-") for p in (tmp_path / "jobs").iterdir())
+
+
+def test_upload_routes_need_key_and_header(song, tmp_path):
+    key = {"X-Banana-Token": "segreto-di-prova"}
+    c = _local_client(_auth_app(tmp_path), headers={"X-Stem-Splitter": "1"})
+    for method, path in [("post", "/api/uploads"), ("get", "/api/uploads/up-000000000000/preview"),
+                         ("get", "/api/uploads/up-000000000000/render?seconds=1"),
+                         ("delete", "/api/uploads/up-000000000000")]:
+        assert getattr(c, method)(path).status_code == 401, path
+    with open(song, "rb") as f:
+        up = c.post("/api/uploads", files={"file": ("a.mp3", f)}, headers=key).json()
+    assert c.get(f"/api/uploads/{up['id']}/preview", headers=key).status_code == 200
+    nh = _local_client(c.app, headers=key)  # chiave ma senza header personalizzato
+    assert nh.post("/api/uploads", files={"file": ("a.mp3", b"x")}).status_code == 403
+    assert nh.delete(f"/api/uploads/{up['id']}").status_code == 403
+    assert nh.post("/api/jobs", data={"upload_id": up["id"]}).status_code == 403
+
+
+def test_render_returns_processed_slice(song, tmp_path):
+    client = _app_client(tmp_path)
+    up = _upload(client, song).json()
+    url = f"/api/uploads/{up['id']}/render"
+    r = client.get(url, params={"pitch": 2, "tempo": 0.9, "start": 1.0, "seconds": 2.0})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("audio/wav")
+    ch, width, rate, frames = _wav_info(r.content)
+    assert (ch, width, rate) == (2, 2, 44100) and frames == round(2.0 * 44100 / 0.9)
+    # tratto che esce dalla fine del brano: si taglia a fine brano
+    total = round(up["duration"] * 44100)
+    r = client.get(url, params={"pitch": 0, "tempo": 1.25, "start": 5.5, "seconds": 3})
+    n = min(round(3 * 44100), _wav_info(client.get(f"/api/uploads/{up['id']}/preview").content)[3] - round(5.5 * 44100))
+    assert _wav_info(r.content)[3] == round(n / 1.25) and 0 < n < 3 * 44100
+    # identità: il tratto in chiaro
+    r = client.get(url, params={"start": 0, "seconds": 1})
+    assert _wav_info(r.content)[3] == 44100
+    for params in ({"seconds": 31}, {"seconds": 0}, {"seconds": -1}, {"seconds": 1, "start": -1},
+                   {"seconds": 1, "pitch": 13}, {"seconds": 1, "tempo": 2}, {"seconds": 1, "start": 99}):
+        assert client.get(url, params=params).status_code == 400, params
+    assert client.get("/api/uploads/up-000000000000/render", params={"seconds": 1}).status_code == 404
+
+
+def test_expired_uploads_are_purged(song, tmp_path):
+    from stem_splitter.jobs import JobManager
+
+    work = tmp_path / "jobs"
+    client = _app_client(tmp_path)
+    up = _upload(client, song).json()
+    mgr = client.app.state.manager
+    past = time.time() - 3 * 24 * 3600
+    os.utime(work / up["id"], (past, past))
+    mgr.purge_expired()
+    assert not (work / up["id"]).exists()
+    assert client.get(f"/api/uploads/{up['id']}/preview").status_code == 404
+    # anche dopo un riavvio
+    (work / "up-0123456789ab").mkdir()
+    (work / "up-0123456789ab" / "input.mp3").write_bytes(b"x")
+    os.utime(work / "up-0123456789ab", (past, past))
+    JobManager(FakeSeparator("cpu"), work, ttl_hours=24)
+    assert not (work / "up-0123456789ab").exists()
+
+
+def test_delete_cancels_running_job_with_pitch_tempo(song, tmp_path):
+    work = tmp_path / "jobs"
+    from stem_splitter.server import create_app
+
+    client = _local_client(create_app(SlowSeparator("cpu"), work), headers={"X-Stem-Splitter": "1"})
+    up = _upload(client, song).json()
+    job_id = client.post("/api/jobs", data={"upload_id": up["id"], "pitch": "3", "tempo": "1.2"}).json()["id"]
+    _wait(client, job_id, statuses=("running",))
+    time.sleep(0.3)
+    assert client.delete(f"/api/jobs/{job_id}").status_code == 200
+    for _ in range(50):
+        if not (work / job_id).exists():
+            break
+        time.sleep(0.1)
+    assert not (work / job_id).exists()
+
+
+def test_cli_passes_pitch_and_tempo(song, tmp_path, monkeypatch, capsys):
+    from stem_splitter import cli
+
+    seen = {}
+
+    class Rec:
+        def __init__(self, device=None):
+            self.info = type("I", (), {"label": "cpu"})()
+
+        def separate(self, path, out, **kw):
+            seen.update(kw)
+            return {}
+
+    monkeypatch.setattr("stem_splitter.separator.Separator", Rec)
+    cli.main(["split", str(song), "--pitch", "2", "--tempo", "0.9", "-o", str(tmp_path / "o")])
+    assert seen["pitch"] == 2 and seen["tempo"] == 0.9
+    seen.clear()
+    cli.main(["split", str(song), "-o", str(tmp_path / "o")])
+    assert seen["pitch"] == 0 and seen["tempo"] == 1.0
+    for bad in (["--pitch", "13"], ["--tempo", "2"], ["--pitch", "1.5"], ["--tempo", "x"]):
+        seen.clear()
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["split", str(song), *bad])
+        assert exc.value.code == 2 and not seen

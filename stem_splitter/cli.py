@@ -10,7 +10,7 @@ import webbrowser
 from pathlib import Path
 
 from .audio import BIT_DEPTHS, FORMATS, SAMPLE_RATES
-from .separator import DEFAULT_STEM, MIDSIDE_MODES, QUALITIES, STEM_OPTIONS
+from .separator import DEFAULT_STEM, MIDSIDE_MODES, PITCH_RANGE, QUALITIES, STEM_OPTIONS, TEMPO_RANGE
 
 
 def _serve(args) -> None:
@@ -59,7 +59,8 @@ def _split(args) -> None:
         try:
             outputs = sep.separate(path, out, stem=args.stem, quality=args.quality,
                                    fmt=args.format, samplerate=args.rate, bit_depth=args.bits,
-                                   midside=args.midside, shifts=args.shifts, progress=progress)
+                                   midside=args.midside, shifts=args.shifts, progress=progress,
+                                   pitch=args.pitch, tempo=args.tempo)
         except Exception as exc:
             print(f"\n✗ {path.name}: {exc}", file=sys.stderr)
             continue
@@ -91,12 +92,20 @@ def main(argv: list[str] | None = None) -> None:
                          help="profondità in bit (WAV/FLAC); 32f = 32 bit float")
     p_split.add_argument("--midside", choices=list(MIDSIDE_MODES), default="off",
                          help="esporta anche i canali Mid/Side: del mix o anche di ogni stem")
+    p_split.add_argument("--pitch", type=int, default=0, metavar="SEMITONI",
+                         help=f"tonalità in semitoni interi, da {PITCH_RANGE[0]} a +{PITCH_RANGE[1]} (default 0)")
+    p_split.add_argument("--tempo", type=float, default=1.0, metavar="FATTORE",
+                         help=f"velocità, da {TEMPO_RANGE[0]} a {TEMPO_RANGE[1]} (1.0 = originale)")
     p_split.add_argument("-o", "--output", default="separated")
     p_split.add_argument("--shifts", type=int, default=None,
                          help="forza il numero di passaggi (sovrascrive la qualità)")
 
     args = parser.parse_args(argv)
     if args.command == "split":
+        if not PITCH_RANGE[0] <= args.pitch <= PITCH_RANGE[1]:
+            parser.error(f"--pitch deve essere un intero da {PITCH_RANGE[0]} a +{PITCH_RANGE[1]}")
+        if not TEMPO_RANGE[0] <= args.tempo <= TEMPO_RANGE[1]:
+            parser.error(f"--tempo deve essere tra {TEMPO_RANGE[0]} e {TEMPO_RANGE[1]}")
         _split(args)
     else:
         if args.command is None:

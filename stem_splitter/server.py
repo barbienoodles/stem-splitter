@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import tempfile
+import wave
 import threading
 import time
 import uuid
 import zipfile
 from pathlib import Path
 
+import numpy as np
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -17,14 +19,17 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from . import outputs as out
-from .outputs import safe_name
+from .outputs import safe_name, settings_suffix
 from .audio import BIT_DEPTHS, FORMATS, INPUT_EXTENSIONS, MP3_MAX_RATE, SAMPLE_RATES, validate_output
 from .auth import AuthMiddleware, LocalAuth, proof
-from .jobs import JobManager
-from .separator import DEFAULT_STEM, MIDSIDE_MODES, QUALITIES, STEM_OPTIONS, Separator
+from . import stretch as _stretch
+from .jobs import PREVIEW_RATE, JobManager
+from .separator import (DEFAULT_STEM, MIDSIDE_MODES, PITCH_RANGE, QUALITIES, STEM_OPTIONS, TEMPO_RANGE,
+                        Separator)
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_UPLOAD_MB = int(os.environ.get("STEM_SPLITTER_MAX_MB", "200"))
+MAX_RENDER_SECONDS = 30
 MEDIA_TYPES = {"wav": "audio/wav", "flac": "audio/flac", "mp3": "audio/mpeg"}
 
 
@@ -168,9 +173,83 @@ def create_app(
         on_shutdown()
         return {"ok": True}
 
+    def _check_settings(pitch: int, tempo: float) -> None:
+        if not PITCH_RANGE[0] <= pitch <= PITCH_RANGE[1]:
+            raise HTTPException(400, f"Tonalità non valida: {pitch} (interi da {PITCH_RANGE[0]} a +{PITCH_RANGE[1]})")
+        if not TEMPO_RANGE[0] <= tempo <= TEMPO_RANGE[1]:
+            raise HTTPException(400, f"Velocità non valida: {tempo} (da {TEMPO_RANGE[0]} a {TEMPO_RANGE[1]})")
+
+    # ---------- caricamento unico e preascolto ----------
+
+    @app.post("/api/uploads", dependencies=[Depends(require_app_header)])
+    async def create_upload(file: UploadFile = File(...)):
+        tmp_path = await run_in_threadpool(_store_upload, file.file, manager.workdir)
+        try:
+            up = await run_in_threadpool(manager.store_upload, file.filename or "audio", tmp_path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        finally:
+            tmp_path.unlink(missing_ok=True)  # già spostato se è andato a buon fine
+        return {"id": up.id, "filename": up.filename, "duration": round(up.duration, 3)}
+
+    def _upload(up_id: str):
+        up = manager.get_upload(up_id)
+        if up is None or not up.preview.exists():
+            raise HTTPException(404, "Caricamento non trovato o scaduto")
+        return up
+
+    @app.get("/api/uploads/{up_id}/preview")
+    def upload_preview(up_id: str):
+        return FileResponse(_upload(up_id).preview, media_type="audio/wav")
+
+    @app.get("/api/uploads/{up_id}/render")
+    def upload_render(up_id: str, pitch: int = 0, tempo: float = 1.0, start: float = 0.0,
+                      seconds: float = 10.0):
+        """Tratto elaborato con il profilo "mix": ripiego per i browser senza AudioWorklet."""
+        up = _upload(up_id)
+        _check_settings(pitch, tempo)
+        if not 0 < seconds <= MAX_RENDER_SECONDS:
+            raise HTTPException(400, f"La durata deve essere tra 0 e {MAX_RENDER_SECONDS} secondi")
+        if not start >= 0:
+            raise HTTPException(400, "L'inizio non può essere negativo")
+        tempo = round(tempo, 2)
+        first = round(start * PREVIEW_RATE)
+        try:
+            with wave.open(str(up.preview)) as w:
+                total = w.getnframes()
+                if first >= total:
+                    raise HTTPException(400, "L'inizio è oltre la fine del brano")
+                w.setpos(first)
+                raw = w.readframes(min(round(seconds * PREVIEW_RATE), total - first))
+        except (wave.Error, FileNotFoundError):
+            raise HTTPException(404, "Caricamento non trovato o scaduto")
+        audio = (np.frombuffer(raw, dtype="<i2").reshape(-1, 2).T.astype(np.float32)) / 32768.0
+        audio = _stretch.stretch(audio, PREVIEW_RATE, pitch, tempo, "mix")
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2")
+        fd, name = tempfile.mkstemp(dir=up.dir, suffix=".wav")
+        os.close(fd)
+        path = Path(name)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(PREVIEW_RATE)
+            w.writeframes(np.ascontiguousarray(pcm.T).tobytes())
+        from starlette.background import BackgroundTask
+
+        return FileResponse(path, media_type="audio/wav", background=BackgroundTask(path.unlink, missing_ok=True))
+
+    @app.delete("/api/uploads/{up_id}", dependencies=[Depends(require_app_header)])
+    def delete_upload(up_id: str):
+        up = manager.take_upload(up_id)
+        if up is None:
+            raise HTTPException(404, "Caricamento non trovato o scaduto")
+        manager.discard_upload(up)
+        return {"ok": True}
+
     @app.post("/api/jobs", dependencies=[Depends(require_app_header)])
     async def create_job(
-        file: UploadFile = File(...),
+        file: UploadFile | None = File(None),
+        upload_id: str | None = Form(None),
         stem: str = Form(DEFAULT_STEM),
         quality: str = Form("standard"),
         format: str = Form("wav"),
@@ -178,24 +257,42 @@ def create_app(
         bit_depth: str = Form("24"),
         midside: str = Form("off"),
         save_to_folder: bool = Form(False),
+        pitch: int = Form(0),
+        tempo: float = Form(1.0),
     ):
+        if (file is None) == (upload_id is None):
+            raise HTTPException(400, "Indica un solo brano: un file oppure un upload_id")
         if stem not in STEM_OPTIONS:
             raise HTTPException(400, f"Stem non valido: {stem}")
         if quality not in QUALITIES:
             raise HTTPException(400, f"Qualità non valida: {quality}")
         if midside not in MIDSIDE_MODES:
             raise HTTPException(400, f"Modalità Mid/Side non valida: {midside}")
+        _check_settings(pitch, tempo)
         try:
             validate_output(format, samplerate, bit_depth)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+        tempo = round(tempo, 2)
+        dest = out.output_dir() if save_to_folder else None
+
+        if upload_id is not None:
+            up = manager.take_upload(upload_id)  # atomico: un secondo uso non lo trova più
+            if up is None:
+                raise HTTPException(404, "Caricamento non trovato o scaduto")
+            try:
+                job = manager.submit(up.filename, up.path, stem, quality, format, samplerate,
+                                     bit_depth, midside, dest_dir=dest, pitch=pitch, tempo=tempo)
+            finally:
+                manager.discard_upload(up)  # il file è già passato al lavoro: resta solo la cartella
+            return job.to_dict()
 
         # copia su disco fuori dall'event loop; il file temporaneo non sopravvive a nessun errore
         tmp_path = await run_in_threadpool(_store_upload, file.file, manager.workdir)
         try:
             job = manager.submit(file.filename or "audio", tmp_path, stem, quality, format,
-                                 samplerate, bit_depth, midside,
-                                 dest_dir=out.output_dir() if save_to_folder else None)
+                                 samplerate, bit_depth, midside, dest_dir=dest,
+                                 pitch=pitch, tempo=tempo)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -289,6 +386,10 @@ def create_app(
     def _base_name(job) -> str:
         return safe_name(Path(job.filename.replace("\\", "/")).stem)
 
+    def _pack_name(job) -> str:
+        """Nome dello zip: segue la cartella salvata, quindi include tonalità/velocità."""
+        return safe_name(_base_name(job) + settings_suffix(job.pitch, job.tempo))
+
     @app.get("/api/jobs/{job_id}/stems/{name}")
     def get_stem(job_id: str, name: str):
         job = _job(job_id)
@@ -296,7 +397,7 @@ def create_app(
         if path is None or not path.exists():
             raise HTTPException(404, "Stem non trovato")
         return FileResponse(path, media_type=MEDIA_TYPES[job.fmt],
-                            filename=f"{_base_name(job)} - {name}.{job.fmt}")
+                            filename=f"{_base_name(job)} - {name}{settings_suffix(job.pitch, job.tempo)}.{job.fmt}")
 
     @app.get("/api/jobs/{job_id}/zip")
     def get_zip(job_id: str):
@@ -310,12 +411,12 @@ def create_app(
             try:
                 with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
                     for name, path in job.outputs.items():
-                        zf.write(path, f"{_base_name(job)} - {name}.{job.fmt}")
+                        zf.write(path, f"{_base_name(job)} - {name}{settings_suffix(job.pitch, job.tempo)}.{job.fmt}")
                 part.replace(zip_path)  # atomico: richieste concorrenti non vedono zip a metà
             finally:
                 part.unlink(missing_ok=True)
         return FileResponse(zip_path, media_type="application/zip",
-                            filename=f"{_base_name(job)} - stems.zip")
+                            filename=f"{_pack_name(job)} - stems.zip")
 
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
     return app
