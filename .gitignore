@@ -5,3 +5,7 @@ __pycache__/
 separated/
 build/
 dist/
+
+# Libreria nativa compilata (non si committa)
+stem_splitter/_native/
+build/native/

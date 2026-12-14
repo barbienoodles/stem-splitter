@@ -206,3 +206,7 @@ I test usano un piccolo HTDemucs con pesi casuali, quindi non scaricano nulla.
 | DELETE | `/api/jobs/{id}` | elimina il lavoro e i file (se è in corso lo interrompe) |
 
 Le richieste che modificano qualcosa (POST, DELETE) richiedono l'header `X-Stem-Splitter: 1`.
+
+## Crediti
+
+- Tonalità e velocità: [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) (licenza MIT), con [signalsmith-linear](https://github.com/Signalsmith-Audio/linear) (MIT).
