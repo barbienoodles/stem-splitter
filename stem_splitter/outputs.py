@@ -22,6 +22,16 @@ PICK_TIMEOUT = 600  # secondi per scegliere la cartella
 _UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
+def settings_suffix(pitch: int, tempo: float) -> str:
+    """Suffisso dei nomi file con tonalità/velocità non di default (vuoto se identità)."""
+    parts = []
+    if pitch:
+        parts.append(f"{pitch:+d} st".replace("-", "\u2212"))
+    if tempo != 1.0:
+        parts.append(f"{round(tempo * 100)}%")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def safe_name(name: str) -> str:
     """Nome di file sicuro su Mac, Windows e Linux (anche dentro uno zip)."""
     name = _UNSAFE_NAME.sub("_", name).strip(" ._")

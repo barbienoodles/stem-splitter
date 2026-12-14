@@ -10,10 +10,15 @@ from typing import Callable
 
 import torch
 
+from . import stretch as _stretch
 from .audio import PEAK_CEILING, load_audio, measure_peak, save_audio, validate_output
 from .device import DeviceInfo, configure_threads, pick_device
+from .outputs import settings_suffix
 
 ProgressFn = Callable[[float, str], None]
+
+PITCH_RANGE = (-12, 12)  # semitoni interi
+TEMPO_RANGE = (0.5, 1.5)  # 1.0 = velocità originale
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,8 @@ class Separator:
         bit_depth: str = "24",
         midside: str = "off",
         shifts: int | None = None,
+        pitch: int = 0,
+        tempo: float = 1.0,
         progress: ProgressFn | None = None,
     ) -> dict[str, Path]:
         if stem not in STEM_OPTIONS:
@@ -149,9 +156,16 @@ class Separator:
             raise ValueError(f"Qualità sconosciuta: {quality}")
         if midside not in MIDSIDE_MODES:
             raise ValueError(f"Modalità Mid/Side sconosciuta: {midside}")
+        if (not isinstance(pitch, int) or isinstance(pitch, bool)
+                or not PITCH_RANGE[0] <= pitch <= PITCH_RANGE[1]):
+            raise ValueError(f"Tonalità non valida: {pitch} (interi da {PITCH_RANGE[0]} a +{PITCH_RANGE[1]})")
+        if not TEMPO_RANGE[0] <= tempo <= TEMPO_RANGE[1]:
+            raise ValueError(f"Velocità non valida: {tempo} (da {TEMPO_RANGE[0]} a {TEMPO_RANGE[1]})")
         validate_output(fmt, samplerate, bit_depth)
         option, q = STEM_OPTIONS[stem], QUALITIES[quality]
         report = progress or (lambda p, m: None)
+        active = not _stretch.is_identity(pitch, tempo)
+        suffix = settings_suffix(pitch, tempo)
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -170,8 +184,22 @@ class Separator:
             std = std if std > 1e-8 else torch.tensor(1.0)
             mix = (wav - mean) / std
 
-            sources = self._run(model, mix, shifts or default_shifts, q.overlap, report)
+            run_report = report
+            if active:  # la separazione occupa 0.08→0.85, il resto è per il cambio di tonalità/velocità
+                def run_report(p: float, m: str) -> None:
+                    report(0.08 + (p - 0.08) * (0.85 - 0.08) / 0.85 if p >= 0.08 else p, m)
+
+            sources = self._run(model, mix, shifts or default_shifts, q.overlap, run_report)
             by_name = dict(zip(model.sources, sources))  # [channels, samples] ciascuno
+
+            if active:
+                # ogni sorgente viene elaborata col suo profilo prima della somma negli stem;
+                # report tra una sorgente e l'altra: così l'annullamento interviene subito
+                for i, src in enumerate(model.sources):
+                    report(0.85 + 0.07 * i / len(model.sources), "Cambio tonalità e velocità…")
+                    processed = _stretch.stretch(by_name[src].numpy(), sr, pitch, tempo,
+                                                 _stretch.profile_for(src))
+                    by_name[src] = torch.from_numpy(processed)
 
             tracks: dict[str, torch.Tensor] = {}
             used = {s for _, parts in option.outputs if parts != REST for s in parts}
@@ -184,7 +212,9 @@ class Separator:
                 for out_name in list(tracks):
                     tracks[f"{out_name}_mid"], tracks[f"{out_name}_side"] = mid_side(tracks[out_name])
             if midside in ("mix", "stems"):
-                tracks["mix_mid"], tracks["mix_side"] = mid_side(wav)
+                # con tonalità/velocità attive il mix è la somma delle sorgenti elaborate
+                reference = sum(by_name.values()) * std + mean if active else wav
+                tracks["mix_mid"], tracks["mix_side"] = mid_side(reference)
 
             gain = 1.0
             if not (fmt == "wav" and bit_depth == "32f"):  # il float conserva gli over
@@ -197,7 +227,7 @@ class Separator:
             outputs: dict[str, Path] = {}
             for i, (out_name, track) in enumerate(tracks.items()):
                 report(0.94 + 0.06 * i / len(tracks), "Salvo i file…")
-                outputs[out_name] = save_audio(track.numpy(), output_dir / out_name, sr, fmt,
+                outputs[out_name] = save_audio(track.numpy(), output_dir / (out_name + suffix), sr, fmt,
                                                out_samplerate=samplerate, bit_depth=bit_depth,
                                                gain=gain)
             report(1.0, "Fatto")

@@ -12,6 +12,7 @@ import torch
 import subprocess
 
 from stem_splitter.audio import ffmpeg_exe, load_audio, probe_samplerate, save_audio
+from stem_splitter.jobs import JobCancelled
 from stem_splitter.separator import DEFAULT_STEM, STEM_OPTIONS, Separator, model_name_for
 
 SR = 44100
@@ -912,3 +913,80 @@ def test_save_audio_explains_silent_ffmpeg_exit(tmp_path, monkeypatch):
         audio.save_audio(np.zeros((2, 44100 * 5), np.float32), tmp_path / "x", 44100, "wav")
     assert "SIGKILL" in str(e.value) and "memoria" in str(e.value)
     assert "0xC0000005" in audio._exit_reason(0xC0000005)  # su Windows il codice è senza segno
+
+
+# --- Tonalità e velocità per sorgente ---------------------------------------
+
+
+def sine(f, sec=3.0, ch=2):
+    t = np.arange(int(SR * sec)) / SR
+    return np.tile(0.3 * np.sin(2 * np.pi * f * t), (ch, 1)).astype(np.float32)
+
+
+def peak_hz(x):
+    s = np.abs(np.fft.rfft(x[0] * np.hanning(x.shape[1])))
+    return np.argmax(s) * SR / x.shape[1]
+
+
+class SineSeparator(FakeSeparator):
+    """Ogni sorgente è la stessa sinusoide a 440 Hz."""
+
+    def _run(self, model, mix, shifts, overlap, report):
+        return torch.stack([torch.from_numpy(sine(440, mix.shape[1] / SR))] * len(model.sources))
+
+
+def test_settings_suffix():
+    from stem_splitter.outputs import settings_suffix
+
+    assert settings_suffix(0, 1.0) == ""
+    assert settings_suffix(2, 0.9) == " (+2 st, 90%)"
+    assert settings_suffix(-3, 1.0) == " (\u22123 st)"
+    assert settings_suffix(0, 1.2) == " (120%)"
+
+
+def test_default_never_calls_engine(song, tmp_path, monkeypatch):
+    monkeypatch.setattr("stem_splitter.stretch.stretch", lambda *a, **k: pytest.fail("chiamato"))
+    out = FakeSeparator("cpu").separate(song, tmp_path, fmt="wav")
+    assert {p.name for p in out.values()} == {"vocals.wav", "drums.wav", "instrumental.wav"}
+
+
+def test_pitch_tempo_lengths_and_names(song, tmp_path):
+    out = FakeSeparator("cpu").separate(song, tmp_path, fmt="wav", samplerate=96000,
+                                        pitch=2, tempo=0.9, midside="mix")
+    n = load_audio(song, SR).shape[1]
+    assert out["vocals"].name == "vocals (+2 st, 90%).wav"
+    assert out["mix_mid"].name == "mix_mid (+2 st, 90%).wav"
+    for p in out.values():
+        assert load_audio(p, 96000).shape[1] == round(round(n / 0.9) * 96000 / SR)
+
+
+def test_drums_source_not_transposed(song, tmp_path):
+    out = SineSeparator("cpu").separate(song, tmp_path, fmt="wav", bit_depth="32f", pitch=5,
+                                        stem="all4")
+    assert abs(peak_hz(load_audio(out["drums"], SR)) / 440 - 1) < 0.01
+    assert abs(peak_hz(load_audio(out["vocals"], SR)) / (440 * 2 ** (5 / 12)) - 1) < 0.01
+
+
+def test_cancel_between_sources(song, tmp_path):
+    calls = []
+
+    def progress(p, msg):
+        if msg.startswith("Cambio tonalità"):
+            calls.append(p)
+            if len(calls) == 2:
+                raise JobCancelled()
+
+    with pytest.raises(JobCancelled):
+        FakeSeparator("cpu").separate(song, tmp_path, fmt="wav", pitch=2, progress=progress)
+    assert len(calls) == 2
+    assert not [p for p in tmp_path.iterdir() if p.is_file()]
+
+
+@pytest.mark.parametrize("kw", [{"pitch": 13}, {"pitch": -13}, {"tempo": 0.4}, {"tempo": 1.6}])
+def test_pitch_tempo_out_of_range(song, tmp_path, kw):
+    class Boom(FakeSeparator):
+        def load_model(self, name):
+            raise AssertionError("modello caricato prima della validazione")
+
+    with pytest.raises(ValueError):
+        Boom("cpu").separate(song, tmp_path, **kw)
