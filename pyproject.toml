@@ -25,6 +25,9 @@ dependencies = [
     "numpy",
     "imageio-ffmpeg>=0.5",
     "fastapi>=0.110",
+    # fastapi recenti chiamano get_logger() di opentelemetry con la firma vecchia:
+    # con opentelemetry-api 1.46 ogni richiesta fallisce con TypeError.
+    "opentelemetry-api<1.46",
     "uvicorn>=0.27",
     "python-multipart>=0.0.9",
 ]
