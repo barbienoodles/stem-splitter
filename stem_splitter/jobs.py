@@ -6,17 +6,16 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 import traceback
 import uuid
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import outputs as out
-import subprocess
-import wave
-
 from .audio import INPUT_EXTENSIONS, SAFE_INPUT, ffmpeg_exe
 from .separator import Separator
 

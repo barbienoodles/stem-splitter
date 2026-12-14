@@ -1069,7 +1069,7 @@ def test_upload_errors(song, tmp_path):
     assert client.delete(f"/api/uploads/{unknown}").status_code == 404
     for bad in ("..", "up-../..", "up-ABCDEF012345", "up-123", "../etc"):
         assert client.get(f"/api/uploads/{bad}/preview").status_code == 404
-        assert client.post("/api/jobs", data={"upload_id": bad}).status_code in (404, 422)
+        assert client.post("/api/jobs", data={"upload_id": bad}).status_code == 404
     up = _upload(client, song).json()
     # file e upload_id insieme, o nessuno dei due
     with open(song, "rb") as f:
@@ -1124,7 +1124,8 @@ def test_render_returns_processed_slice(song, tmp_path):
     r = client.get(url, params={"start": 0, "seconds": 1})
     assert _wav_info(r.content)[3] == 44100
     for params in ({"seconds": 31}, {"seconds": 0}, {"seconds": -1}, {"seconds": 1, "start": -1},
-                   {"seconds": 1, "pitch": 13}, {"seconds": 1, "tempo": 2}, {"seconds": 1, "start": 99}):
+                   {"seconds": 1, "pitch": 13}, {"seconds": 1, "tempo": 2}, {"seconds": 1, "start": 99},
+                   {"seconds": 1, "start": "inf"}, {"seconds": "inf"}, {"seconds": "nan"}, {"seconds": 1, "start": "nan"}):
         assert client.get(url, params=params).status_code == 400, params
     assert client.get("/api/uploads/up-000000000000/render", params={"seconds": 1}).status_code == 404
 
@@ -1190,3 +1191,13 @@ def test_cli_passes_pitch_and_tempo(song, tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit) as exc:
             cli.main(["split", str(song), *bad])
         assert exc.value.code == 2 and not seen
+
+
+def test_preview_and_render_of_vanished_upload_are_404(song, tmp_path):
+    import shutil
+
+    client = _app_client(tmp_path)
+    up = _upload(client, song).json()
+    shutil.rmtree(tmp_path / "jobs" / up["id"])  # sparito mentre il record esiste ancora
+    assert client.get(f"/api/uploads/{up['id']}/preview").status_code == 404
+    assert client.get(f"/api/uploads/{up['id']}/render", params={"seconds": 1}).status_code == 404

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
-import wave
 import threading
 import time
 import uuid
+import wave
 import zipfile
 from pathlib import Path
 
@@ -16,14 +17,15 @@ from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, U
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from . import __version__
 from . import outputs as out
-from .outputs import safe_name, settings_suffix
+from . import stretch as _stretch
 from .audio import BIT_DEPTHS, FORMATS, INPUT_EXTENSIONS, MP3_MAX_RATE, SAMPLE_RATES, validate_output
 from .auth import AuthMiddleware, LocalAuth, proof
-from . import stretch as _stretch
 from .jobs import PREVIEW_RATE, JobManager
+from .outputs import safe_name, settings_suffix
 from .separator import (DEFAULT_STEM, MIDSIDE_MODES, PITCH_RANGE, QUALITIES, STEM_OPTIONS, TEMPO_RANGE,
                         Separator)
 
@@ -200,7 +202,12 @@ def create_app(
 
     @app.get("/api/uploads/{up_id}/preview")
     def upload_preview(up_id: str):
-        return FileResponse(_upload(up_id).preview, media_type="audio/wav")
+        path = _upload(up_id).preview
+        try:
+            path.stat()
+        except OSError:  # rimosso (eliminato, consumato o scaduto) proprio ora
+            raise HTTPException(404, "Caricamento non trovato o scaduto")
+        return FileResponse(path, media_type="audio/wav")
 
     @app.get("/api/uploads/{up_id}/render")
     def upload_render(up_id: str, pitch: int = 0, tempo: float = 1.0, start: float = 0.0,
@@ -208,6 +215,8 @@ def create_app(
         """Tratto elaborato con il profilo "mix": ripiego per i browser senza AudioWorklet."""
         up = _upload(up_id)
         _check_settings(pitch, tempo)
+        if not (math.isfinite(start) and math.isfinite(seconds)):
+            raise HTTPException(400, "Inizio e durata devono essere numeri finiti")
         if not 0 < seconds <= MAX_RENDER_SECONDS:
             raise HTTPException(400, f"La durata deve essere tra 0 e {MAX_RENDER_SECONDS} secondi")
         if not start >= 0:
@@ -226,16 +235,22 @@ def create_app(
         audio = (np.frombuffer(raw, dtype="<i2").reshape(-1, 2).T.astype(np.float32)) / 32768.0
         audio = _stretch.stretch(audio, PREVIEW_RATE, pitch, tempo, "mix")
         pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2")
-        fd, name = tempfile.mkstemp(dir=up.dir, suffix=".wav")
-        os.close(fd)
-        path = Path(name)
-        with wave.open(str(path), "wb") as w:
-            w.setnchannels(2)
-            w.setsampwidth(2)
-            w.setframerate(PREVIEW_RATE)
-            w.writeframes(np.ascontiguousarray(pcm.T).tobytes())
-        from starlette.background import BackgroundTask
-
+        path = None
+        try:
+            fd, name = tempfile.mkstemp(dir=up.dir, suffix=".wav")
+            os.close(fd)
+            path = Path(name)
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(PREVIEW_RATE)
+                w.writeframes(np.ascontiguousarray(pcm.T).tobytes())
+        except FileNotFoundError:  # la cartella è sparita durante la richiesta
+            raise HTTPException(404, "Caricamento non trovato o scaduto")
+        except BaseException:
+            if path is not None:
+                path.unlink(missing_ok=True)
+            raise
         return FileResponse(path, media_type="audio/wav", background=BackgroundTask(path.unlink, missing_ok=True))
 
     @app.delete("/api/uploads/{up_id}", dependencies=[Depends(require_app_header)])
