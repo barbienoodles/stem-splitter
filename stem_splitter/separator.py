@@ -161,6 +161,7 @@ class Separator:
             raise ValueError(f"Tonalità non valida: {pitch} (interi da {PITCH_RANGE[0]} a +{PITCH_RANGE[1]})")
         if not TEMPO_RANGE[0] <= tempo <= TEMPO_RANGE[1]:
             raise ValueError(f"Velocità non valida: {tempo} (da {TEMPO_RANGE[0]} a {TEMPO_RANGE[1]})")
+        tempo = round(tempo, 2)  # passo 1%: il suffisso e l'identità restano coerenti
         validate_output(fmt, samplerate, bit_depth)
         option, q = STEM_OPTIONS[stem], QUALITIES[quality]
         report = progress or (lambda p, m: None)
@@ -191,15 +192,17 @@ class Separator:
 
             sources = self._run(model, mix, shifts or default_shifts, q.overlap, run_report)
             by_name = dict(zip(model.sources, sources))  # [channels, samples] ciascuno
+            del sources  # niente riferimenti extra: gli originali si liberano man mano
 
             if active:
                 # ogni sorgente viene elaborata col suo profilo prima della somma negli stem;
                 # report tra una sorgente e l'altra: così l'annullamento interviene subito
                 for i, src in enumerate(model.sources):
                     report(0.85 + 0.07 * i / len(model.sources), "Cambio tonalità e velocità…")
-                    processed = _stretch.stretch(by_name[src].numpy(), sr, pitch, tempo,
-                                                 _stretch.profile_for(src))
-                    by_name[src] = torch.from_numpy(processed)
+                    original = by_name.pop(src)
+                    by_name[src] = torch.from_numpy(_stretch.stretch(
+                        original.numpy(), sr, pitch, tempo, _stretch.profile_for(src)))
+                    del original  # l'originale non serve più
 
             tracks: dict[str, torch.Tensor] = {}
             used = {s for _, parts in option.outputs if parts != REST for s in parts}
