@@ -28,6 +28,8 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install ".[dev]"
           pip install --no-deps "demucs>=4.1.0,<5"
+      - name: Motore tonalità/velocità (libreria nativa)
+        run: python scripts/build_native.py
       - run: pytest -q
 
   build:
