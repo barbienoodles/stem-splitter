@@ -1037,6 +1037,11 @@ private:
 			for (int i = 0; i < pool; ++i) e = std::max(e, formantMetric[j*pool + i]);
 			bsLog[j] = std::log(e + floorE);
 		}
+		// DC e rombo sotto 0.75*f0Min non sono voce: esclusi dalla stima di f0 e dall'inviluppo
+		// (altrimenti un offset gonfia l'inviluppo in basso e trasposto diventa un picco enorme).
+		int lowBin = std::min(bands - 1, int(std::ceil(f0Min*Sample(0.75)*stft.fftSamples())));
+		int jLow = std::min(M - 1, (lowBin + pool - 1)/pool);
+		for (int j = 0; j < jLow; ++j) bsLog[j] = bsLog[jLow];
 
 		// Periodo (in campioni) dall'autocorrelazione
 		int N2 = 2*bands;
@@ -1056,7 +1061,7 @@ private:
 			}
 			bsNorm.assign(tauMax + 2, 0);
 		}
-		for (int k = 0; k < bands; ++k) bsAcfFreq[k] = bsAcfFreq[N2 - 1 - k] = formantMetric[k];
+		for (int k = 0; k < bands; ++k) bsAcfFreq[k] = bsAcfFreq[N2 - 1 - k] = (k < lowBin ? 0 : formantMetric[k]);
 		bsAcfFft.fft(bsAcfFreq.data(), bsAcfTime.data());
 		auto acf = [&](int t) -> Sample {
 			Complex twist = std::polar(Sample(1), Sample(-M_PI)*t/N2); // simmetria intorno a -1/2

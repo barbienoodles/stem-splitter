@@ -45,14 +45,31 @@ def test_vocals_shift_pitch():
     assert abs(peak_hz(out) / (220 * 2 ** (3 / 12)) - 1) < 0.01
 
 
-def test_very_short_input():
-    assert stretch(sine(440, 0.2), SR, 4, 0.7).shape == (2, round(SR * 0.2 / 0.7))
+PROFILES = ["mix", "vocals", "drums", "tonal"]
 
 
-def test_silence_and_extremes_finite():
+@pytest.mark.parametrize("profile", PROFILES)
+def test_very_short_input(profile):
+    out = stretch(sine(440, 0.2), SR, 4, 0.7, profile)
+    assert out.shape == (2, round(SR * 0.2 / 0.7))
+    assert np.isfinite(out).all()
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_silence_and_extremes_finite(profile):
     for st, tp in [(12, 0.5), (-12, 1.5)]:
-        assert np.isfinite(stretch(np.zeros((2, SR), np.float32), SR, st, tp)).all()
-        assert np.isfinite(stretch(sine(80), SR, st, tp)).all()
+        assert np.isfinite(stretch(np.zeros((2, SR), np.float32), SR, st, tp, profile)).all()
+        assert np.isfinite(stretch(sine(80), SR, st, tp, profile)).all()
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_non_finite_input_stays_local(profile):
+    # un NaN isolato diventa silenzio, non contamina il resto
+    x = sine(440)
+    x[:, SR] = np.nan
+    out = stretch(x, SR, -3, 0.8, profile)
+    assert np.isfinite(out).all()
+    assert np.sqrt(np.mean(out[:, :SR // 2] ** 2)) > 0.1
 
 
 @pytest.mark.parametrize("st,tp", [(13, 1.0), (0, 0.49), (0, 1.51), (1.5, 1.0)])
@@ -116,10 +133,8 @@ def noise_bursts():
 
 
 def worst_pre_echo_db(y, onsets, tempo):
-    """Energia sopra 1 kHz tra 40 e 8 ms prima di ogni colpo, rispetto ai 20 ms dopo (dB)."""
-    spec = np.fft.rfft(y[0])
-    spec[np.fft.rfftfreq(y.shape[1], 1 / SR) < 1000] = 0
-    h = np.fft.irfft(spec, y.shape[1])
+    """Energia (passa-alto) tra 40 e 8 ms prima di ogni colpo, rispetto ai 20 ms dopo (dB)."""
+    h = np.diff(y[0], 2)  # seconda differenza: passa-alto cortissimo, niente code prima del colpo
     worst = -np.inf
     for o in onsets:
         c = int(o / tempo * SR)
@@ -129,9 +144,45 @@ def worst_pre_echo_db(y, onsets, tempo):
     return worst
 
 
-@pytest.mark.parametrize("profile,limit", [("drums", -33), ("tonal", -30), ("vocals", -30)])
+def sung_notes():
+    """Note cantate (armoniche con attacco netto) separate da pause: il profilo voce trova f0."""
+    x = np.zeros(SR * 4)
+    t = np.arange(int(0.45 * SR)) / SR
+    onsets = [0.5, 1.2, 1.9, 2.6, 3.3]
+    for o, f0 in zip(onsets, [220, 262, 294, 330, 247]):
+        note = sum(np.sin(2 * np.pi * k * f0 * t) / k for k in range(1, int(8000 / f0)))
+        s = int(o * SR)
+        x[s:s + len(t)] += note * np.exp(-t / 0.25) * np.minimum(1, t / 0.001)
+    return np.tile(0.1 * x, (2, 1)).astype(np.float32), onsets
+
+
+@pytest.mark.parametrize("profile,limit", [("drums", -35), ("tonal", -30), ("mix", -30)])
 def test_slowdown_limits_pre_echo(profile, limit):
     # rallentando, i colpi non devono "anticiparsi" (prima delle migliorie: -28 dB)
     x, onsets = noise_bursts()
     out = stretch(x, SR, 0, 0.8, profile)
     assert worst_pre_echo_db(out, onsets, 0.8) < limit
+
+
+def test_slowdown_limits_pre_echo_vocals():
+    x, onsets = sung_notes()
+    out = stretch(x, SR, 0, 0.8, "vocals")
+    assert worst_pre_echo_db(out, onsets, 0.8) < -39  # prima: -35.6 dB
+
+
+def tones(freqs, sec=4.0):
+    t = np.arange(int(SR * sec)) / SR
+    x = sum(np.sin(2 * np.pi * f * t) for f in freqs) / np.sqrt(len(freqs))
+    return np.tile(0.3 * x, (2, 1)).astype(np.float32)
+
+
+@pytest.mark.parametrize("profile", ["tonal", "mix"])
+@pytest.mark.parametrize("st,tp", [(-12, 1.5), (-5, 0.8), (-7, 1.2), (7, 0.8)])
+@pytest.mark.parametrize("freqs", [[250], [440], [1000], [3000], [5000], [220, 277.2, 329.6, 440]])
+def test_pitch_and_speed_keep_level(profile, st, tp, freqs):
+    # suoni stabili, tonalità e velocità insieme: il limitatore di pre-eco non deve abbassarli
+    x = tones(freqs)
+    out = stretch(x, SR, st, tp, profile)
+    mid = out[:, int(0.5 * SR / tp):int(3.5 * SR / tp)]
+    ref = x[:, SR // 2:SR * 3]
+    assert abs(10 * np.log10(np.mean(mid ** 2) / np.mean(ref ** 2))) < 0.6

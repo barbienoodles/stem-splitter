@@ -86,7 +86,7 @@ double medianF0(const Planar &in, int64_t frames, double samplerate) {
 double blockSeconds(int profile, double vocalF0) {
 	if (profile == kDrums) return 0.04;
 	if (profile == kVocals) {
-		if (vocalF0 <= 0 || vocalF0 < 140) return 0.12;
+		if (vocalF0 < 140) return 0.12; // anche 0 = non trovato
 		if (vocalF0 < 200) return 0.10;
 		if (vocalF0 < 280) return 0.08;
 		return 0.07;
@@ -121,6 +121,10 @@ bool run(Planar &in, int64_t frames, Planar &out, int64_t outFrames,
 		outPtr[c] = out[c].data();
 	}
 	if (!stretch.exact(inPtr, int(frames), outPtr, int(outFrames))) return false;
+	// un campione non finito spalmerebbe NaN su un'intera finestra del limitatore
+	for (auto &ch : out)
+		for (auto &v : ch)
+			if (!std::isfinite(v)) v = 0.0f;
 
 	// Cambi di velocità: togli il pre-eco sopra i 200 Hz. Sulla voce trasposta no: la
 	// correzione dei formanti cambia già l'energia per banda e il confronto non sarebbe equo.
@@ -145,7 +149,10 @@ BS_EXPORT int bs_process(const float *in, int channels, int64_t frames, double s
 	try {
 		Planar planar(channels, std::vector<float>(size_t(frames)));
 		for (int64_t i = 0; i < frames; ++i)
-			for (int c = 0; c < channels; ++c) planar[c][size_t(i)] = in[i * channels + c];
+			for (int c = 0; c < channels; ++c) {
+				float v = in[i * channels + c];
+				planar[c][size_t(i)] = std::isfinite(v) ? v : 0.0f; // NaN/inf in ingresso: silenzio
+			}
 
 		// Il motore richiede un minimo di ingresso (latenza di ingresso + uscita).
 		// Brani più corti: si accoda silenzio e si ritaglia l'uscita.

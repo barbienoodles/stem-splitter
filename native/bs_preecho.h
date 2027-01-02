@@ -6,7 +6,15 @@
 // l'energia dell'uscita con quella dell'ingresso riportata sulla scala temporale
 // dell'uscita: dove l'uscita supera l'ingresso di oltre `headroomDb` (cioè energia che
 // nell'originale in quel momento non c'era), la si riporta al livello dell'originale.
-// Altrove il guadagno è 1 e il segnale passa identico (ricostruzione perfetta).
+// Altrove il segnale passa identico (i campioni non toccati da alcun intervento non vengono
+// riscritti).
+//
+// Con la trasposizione, la banda [a, b] dell'uscita si confronta con [a/r, b/r] dell'ingresso:
+// il motore conserva l'energia sia dei parziali sia del rumore in quella corrispondenza, quindi
+// nessuna normalizzazione per larghezza. Le bande hanno pesi frazionari ai bordi e, sul lato
+// ingresso, un margine pari al lobo principale della finestra: un parziale vicino al bordo
+// (che dopo la trasposizione cade in una posizione relativa diversa) non viene mai contato
+// meno in ingresso che in uscita, quindi il livello dei suoni stabili non cambia.
 #pragma once
 
 #include <algorithm>
@@ -20,24 +28,26 @@
 namespace bs {
 
 struct PreEchoLimiter {
-	double headroomDb = 3;   // margine prima di intervenire
-	double minHz = 200;      // bande trattate: [minHz, maxHz]; più in basso le finestre corte
-	double maxHz = 1e9;      // non stimano bene l'energia
+	double headroomDb = 3;     // margine prima di intervenire
+	double minHz = 200;        // sotto questa frequenza le finestre corte non stimano bene l'energia
+	double maxHz = 1e9;        // bande trattate: [minHz, maxHz]
+	double floorDb = -40;      // attenuazione massima
+	double freqRatio = 1;      // trasposizione (uscita/ingresso) per allineare le bande
 	double windowSec = 0.0116; // finestra di analisi (~12 ms)
-	double floorDb = -40;    // attenuazione massima
-	double freqRatio = 1;    // trasposizione (uscita/ingresso) per allineare le bande
-	int contextFrames = 1;   // tolleranza temporale (in frame) sull'ingresso
+	int contextFrames = 1;     // tolleranza temporale (in frame) sull'ingresso
 
 	// in/out planari; out viene modificato sul posto. rate = inFrames/outFrames.
 	void process(const std::vector<std::vector<float>> &in, int64_t inFrames,
 	             std::vector<std::vector<float>> &out, int64_t outFrames, double samplerate) {
 		int channels = int(out.size());
-		if (channels < 1 || inFrames < 1 || outFrames < 1) return;
+		if (channels < 1 || inFrames < 1 || outFrames < 1 || !(freqRatio > 0)) return;
 		int N = 256;
 		while (N < samplerate*windowSec) N *= 2;
-		int H = N/4;
+		int H = N/4, overlap = N/H;
 		int bins = N/2 + 1;
 		double rate = double(inFrames)/double(outFrames);
+		double binHz = samplerate/N;
+		const double lobe = 2; // semi-larghezza del lobo principale di Hann, in bin
 
 		using Complex = std::complex<float>;
 		signalsmith::linear::SplitFFT<float> fft(N);
@@ -47,21 +57,25 @@ struct PreEchoLimiter {
 		for (int i = 0; i < N; ++i) wsum += double(window[i])*window[i];
 		float olaScale = float(H/wsum); // Hann^2 con passo N/4 -> somma costante
 
-		// Bande (uscita): mezze ottave da minHz fino a Nyquist
+		// Bande dell'uscita (in bin frazionari): mezze ottave, larghe almeno 6 bin; la prima parte
+		// un lobo sopra minHz, così l'energia sotto minHz non vi entra per dispersione.
+		double top = std::min(samplerate*0.5, maxHz)/binHz;
 		std::vector<double> edges;
-		double top = std::min(samplerate*0.5, maxHz);
-		for (double f = minHz; f < top*0.999; f *= std::pow(2.0, 1.0/2)) edges.push_back(f);
+		for (double e = minHz/binHz + lobe; e < top - 3; e = std::max(e*std::sqrt(2.0), e + 6)) edges.push_back(e);
+		if (edges.size() < 1) return;
 		edges.push_back(top);
 		int nBands = int(edges.size()) - 1;
-		if (nBands < 1) return;
-		auto binOf = [&](double f) { return std::max(0, std::min(bins - 1, int(std::round(f*N/samplerate)))); };
-		std::vector<int> outLo(nBands), outHi(nBands), inLo(nBands), inHi(nBands);
-		for (int b = 0; b < nBands; ++b) {
-			outLo[b] = binOf(edges[b]);
-			outHi[b] = std::max(outLo[b] + 1, binOf(edges[b + 1]));
-			inLo[b] = binOf(edges[b]/freqRatio);
-			inHi[b] = std::max(inLo[b] + 1, binOf(edges[b + 1]/freqRatio));
-		}
+		// somma di potenza con peso frazionario: il bin i copre [i - 1/2, i + 1/2]
+		auto bandSum = [&](const std::vector<float> &p, double lo, double hi) {
+			lo = std::max(0.0, lo);
+			hi = std::min(double(bins) - 0.5, hi);
+			double s = 0;
+			for (int i = std::max(0, int(std::floor(lo + 0.5))); i < bins && i - 0.5 < hi; ++i) {
+				double w = std::min(hi, i + 0.5) - std::max(lo, i - 0.5);
+				if (w > 0) s += w*p[i];
+			}
+			return s;
+		};
 
 		std::vector<Complex> time(N), freq(N);
 		auto frameSpectrum = [&](const std::vector<std::vector<float>> &x, int64_t len, int c, int64_t centre) {
@@ -73,7 +87,7 @@ struct PreEchoLimiter {
 			fft.fft(time.data(), freq.data());
 		};
 
-		// Energia per banda dell'ingresso, frame centrati su k*H
+		// Energia per banda dell'ingresso (già riportata alle bande dell'uscita), frame centrati su k*H
 		int64_t nIn = inFrames/H + 2;
 		std::vector<float> inPow(size_t(nIn)*nBands, 0.0f);
 		std::vector<float> binPow(bins);
@@ -84,22 +98,22 @@ struct PreEchoLimiter {
 				for (int i = 0; i < bins; ++i) binPow[i] += std::norm(freq[i]);
 			}
 			for (int b = 0; b < nBands; ++b) {
-				double s = 0;
-				for (int i = inLo[b]; i < inHi[b]; ++i) s += binPow[i];
-				// normalizza per larghezza, così bande mappate di larghezza diversa restano confrontabili
-				inPow[size_t(k)*nBands + b] = float(s*(outHi[b] - outLo[b])/double(inHi[b] - inLo[b]));
+				inPow[size_t(k)*nBands + b] = float(bandSum(binPow, edges[b]/freqRatio - lobe,
+				                                              edges[b + 1]/freqRatio + lobe));
 			}
 		}
 
 		double headroom = std::pow(10.0, headroomDb/10);
 		float gainFloor = float(std::pow(10.0, floorDb/20));
-		std::vector<std::vector<float>> result(channels, std::vector<float>(size_t(outFrames), 0.0f));
 		std::vector<std::vector<Complex>> spectra(channels, std::vector<Complex>(N));
-		std::vector<float> gains(nBands), binGain(bins);
+		std::vector<float> gains(nBands), rawGains(nBands), binGain(bins);
 		std::vector<double> centres(nBands);
-		for (int b = 0; b < nBands; ++b) centres[b] = 0.5*(outLo[b] + outHi[b]);
-		int64_t jStart = -(N/H), jEnd = outFrames/H + N/H;
-		bool anyChange = false;
+		for (int b = 0; b < nBands; ++b) centres[b] = 0.5*(edges[b] + edges[b + 1]);
+		// Accumulo di sintesi: solo N campioni per canale (la finestra corrente), scritti in `out`
+		// appena completi. Non serve una seconda copia dell'uscita intera.
+		std::vector<std::vector<float>> acc(channels, std::vector<float>(N, 0.0f));
+		std::vector<char> changedRing(overlap, 0); // interventi negli ultimi `overlap` frame
+		int64_t jStart = -overlap, jEnd = outFrames/H + overlap;
 		for (int64_t j = jStart; j <= jEnd; ++j) {
 			int64_t centre = j*H;
 			std::fill(binPow.begin(), binPow.end(), 0.0f);
@@ -116,21 +130,25 @@ struct PreEchoLimiter {
 				for (int64_t k = std::max<int64_t>(0, k0); k <= std::min<int64_t>(nIn - 1, k1); ++k) {
 					allowed = std::max<double>(allowed, inPow[size_t(k)*nBands + b]);
 				}
-				double s = 0;
-				for (int i = outLo[b]; i < outHi[b]; ++i) s += binPow[i];
+				double s = bandSum(binPow, edges[b], edges[b + 1]);
 				float g = 1;
-				if (s > allowed*headroom && s > 1e-20) {
-					g = float(std::sqrt(allowed*headroom/s));
-					g = std::max(g, gainFloor);
-					changed = true;
-				}
-				gains[b] = g;
+				if (s > allowed*headroom && s > 1e-20) g = std::max(float(std::sqrt(allowed*headroom/s)), gainFloor);
+				rawGains[b] = g;
 			}
-			// guadagno per bin: interpolazione lineare tra i centri di banda; sotto minHz nessun intervento
+			// Una banda si attenua solo se lo fa anche una vicina: le code (lobi laterali) di un
+			// parziale forte, che la trasposizione allarga o stringe in modo diverso da ingresso a
+			// uscita, non devono abbassare il parziale stesso. Il pre-eco vero è a banda larga.
+			for (int b = 0; b < nBands; ++b) {
+				float g = rawGains[b];
+				if (b > 0) g = std::max(g, rawGains[b - 1]);
+				if (b + 1 < nBands) g = std::max(g, rawGains[b + 1]);
+				gains[b] = g;
+				if (g < 1) changed = true;
+			}
 			if (changed) {
-				anyChange = true;
+				// guadagno per bin: interpolazione lineare tra i centri di banda; fuori dalle bande 1
 				for (int i = 0; i < bins; ++i) {
-					if (i < outLo[0] || i >= outHi[nBands - 1]) { binGain[i] = 1; continue; }
+					if (i < edges[0] || i >= edges[nBands]) { binGain[i] = 1; continue; }
 					if (i <= centres[0]) { binGain[i] = gains[0]; continue; }
 					if (i >= centres[nBands - 1]) { binGain[i] = gains[nBands - 1]; continue; }
 					int b = 0;
@@ -139,6 +157,7 @@ struct PreEchoLimiter {
 					binGain[i] = float(gains[b] + (gains[b + 1] - gains[b])*r);
 				}
 			}
+			float scale = olaScale/N;
 			for (int c = 0; c < channels; ++c) {
 				auto &sp = spectra[c];
 				if (changed) {
@@ -146,15 +165,26 @@ struct PreEchoLimiter {
 					for (int i = 1; i < N/2; ++i) sp[N - i] = std::conj(sp[i]);
 				}
 				fft.ifft(sp.data(), time.data());
-				float scale = olaScale/N;
-				for (int i = 0; i < N; ++i) {
-					int64_t idx = centre - N/2 + i;
-					if (idx >= 0 && idx < outFrames) result[c][size_t(idx)] += time[i].real()*window[i]*scale;
+				for (int i = 0; i < N; ++i) acc[c][i] += time[i].real()*window[i]*scale;
+			}
+			changedRing[size_t((j - jStart)%overlap)] = changed;
+			// I primi H campioni della finestra sono completi: nessun frame successivo li copre
+			// (e nessun frame successivo li legge). Si riscrivono solo se un frame che li copre
+			// è stato modificato.
+			bool touched = false;
+			for (char f : changedRing) touched = touched || f;
+			int64_t base = centre - N/2;
+			for (int c = 0; c < channels; ++c) {
+				if (touched) {
+					for (int i = 0; i < H; ++i) {
+						int64_t idx = base + i;
+						if (idx >= 0 && idx < outFrames) out[c][size_t(idx)] = acc[c][i];
+					}
 				}
+				std::copy(acc[c].begin() + H, acc[c].end(), acc[c].begin());
+				std::fill(acc[c].end() - H, acc[c].end(), 0.0f);
 			}
 		}
-		if (!anyChange) return;
-		for (int c = 0; c < channels; ++c) out[c].swap(result[c]);
 	}
 };
 
