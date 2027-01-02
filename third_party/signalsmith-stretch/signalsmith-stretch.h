@@ -133,6 +133,15 @@ struct SignalsmithStretch {
 	void setFormantBase(Sample baseFreq=0) {
 		formantBaseFreq = baseFreq;
 	}
+	// Banana Split: stima dei formanti con "true envelope" (inviluppo cepstrale, ordine pari a metà
+	// del periodo stimato per autocorrelazione) al posto del peak-hold originale, che su voci vere
+	// sbaglia spesso f0 e lascia i formanti seguire la tonalità. Frequenze normalizzate (Hz/samplerate).
+	void setFormantTrueEnvelope(bool enable, Sample f0Min=0, Sample f0Max=0, Sample f0Default=0) {
+		bsTrueEnvelope = enable;
+		bsF0Min = f0Min;
+		bsF0Max = f0Max;
+		bsF0Default = f0Default;
+	}
 	
 	// Provide previous input ("pre-roll") to smoothly change the input location without interrupting the output.  This doesn't do any calculation, just copies intput to a buffer.
 	// You should ideally feed it `seekLength()` frames of input, unless it's directly after a `.reset()` (in which case `.outputSeek()` might be a better choice)
@@ -967,6 +976,151 @@ private:
 	
 	Sample freqEstimate;
 	
+	// Banana Split: true envelope (Röbel & Rodet 2005) sul log-spettro di potenza.
+	// - f0: autocorrelazione (antitrasformata dello spettro di potenza) corretta per quella della
+	//   finestra di analisi; periodo = il più corto con correlazione >= 90% del massimo.
+	// - i bin sono raggruppati per massimo (gruppi più stretti di f0Min/2: le armoniche restano),
+	//   così l'FFT cepstrale è piccola;
+	// - punto di partenza: interpolazione (in log) tra i massimi su una finestra di un'armonica,
+	//   altrimenti con armoniche rade e strette il true envelope converge lentissimo;
+	// - ordine cepstrale = metà periodo; sotto la fondamentale l'inviluppo resta piatto.
+	bool bsTrueEnvelope = false;
+	Sample bsF0Min = 0, bsF0Max = 0, bsF0Default = 0;
+	int bsPool = 0, bsM = 0;
+	signalsmith::linear::SplitFFT<Sample> bsFft, bsAcfFft;
+	std::vector<Complex> bsTime, bsFreq, bsAcfTime, bsAcfFreq;
+	std::vector<Sample> bsLog, bsEnv, bsWork, bsFloor, bsWinAcf, bsNorm;
+	static constexpr int bsIterations = 16;
+
+	void bsLifter(const std::vector<Sample> &logSpec, int order, std::vector<Sample> &env) {
+		int M = bsM, N = 2*bsM;
+		// estensione pari (simmetrica intorno a -1/2): il filtro cepstrale resta reale
+		for (int k = 0; k < M; ++k) bsTime[k] = bsTime[N - 1 - k] = logSpec[k];
+		bsFft.fft(bsTime.data(), bsFreq.data());
+		for (int q = order + 1; q < N - order; ++q) bsFreq[q] = 0;
+		bsFft.ifft(bsFreq.data(), bsTime.data());
+		Sample scale = Sample(1)/N;
+		for (int k = 0; k < M; ++k) env[k] = bsTime[k].real()*scale;
+	}
+
+	void bsComputeTrueEnvelope() {
+		Sample f0Min = bsF0Min > 0 ? bsF0Min : Sample(60)/44100;
+		Sample f0Max = bsF0Max > 0 ? bsF0Max : Sample(1000)/44100;
+		Sample f0Default = bsF0Default > 0 ? bsF0Default : Sample(350)/44100;
+		int pool = 1;
+		Sample binWidth = Sample(1)/stft.fftSamples();
+		while (pool < 16 && (pool*2)*binWidth <= f0Min*Sample(0.5) && bands%(pool*2) == 0
+				&& signalsmith::linear::SplitFFT<Sample>::fastSizeAbove(bands/pool) == size_t(bands/pool)) { // 2M = bands/pool
+			pool *= 2;
+		}
+		int M = bands/pool;
+		if (pool != bsPool || M != bsM) {
+			bsPool = pool;
+			bsM = M;
+			bsFft.resize(2*M);
+			bsTime.assign(2*M, 0);
+			bsFreq.assign(2*M, 0);
+			bsLog.assign(M, 0);
+			bsEnv.assign(M, 0);
+			bsWork.assign(M, 0);
+			bsFloor.assign(M, 0);
+		}
+		Sample maxE = 0;
+		for (int b = 0; b < bands; ++b) maxE = std::max(maxE, formantMetric[b]);
+		if (maxE <= noiseFloor) { // silenzio: nessuna correzione
+			for (auto &e : formantMetric) e = 1;
+			return;
+		}
+		Sample floorE = maxE*Sample(1e-10);
+		for (int j = 0; j < M; ++j) {
+			Sample e = 0;
+			for (int i = 0; i < pool; ++i) e = std::max(e, formantMetric[j*pool + i]);
+			bsLog[j] = std::log(e + floorE);
+		}
+
+		// Periodo (in campioni) dall'autocorrelazione
+		int N2 = 2*bands;
+		int tauMin = std::max(2, int(std::floor(1/f0Max)));
+		int tauMax = std::min(bands - 2, int(std::ceil(1/f0Min)));
+		if (int(bsAcfTime.size()) != N2 || int(bsWinAcf.size()) != tauMax + 2) {
+			bsAcfFft.resize(N2);
+			bsAcfTime.assign(N2, 0);
+			bsAcfFreq.assign(N2, 0);
+			const Sample *w = stft.analysisWindow();
+			int L = int(stft.blockSamples());
+			bsWinAcf.assign(tauMax + 2, 0);
+			for (int t = 0; t <= tauMax + 1; ++t) {
+				double sum = 0;
+				for (int i = 0; i + t < L; ++i) sum += double(w[i])*w[i + t];
+				bsWinAcf[t] = Sample(sum);
+			}
+			bsNorm.assign(tauMax + 2, 0);
+		}
+		for (int k = 0; k < bands; ++k) bsAcfFreq[k] = bsAcfFreq[N2 - 1 - k] = formantMetric[k];
+		bsAcfFft.fft(bsAcfFreq.data(), bsAcfTime.data());
+		auto acf = [&](int t) -> Sample {
+			Complex twist = std::polar(Sample(1), Sample(-M_PI)*t/N2); // simmetria intorno a -1/2
+			return (bsAcfTime[t]*twist).real();
+		};
+		Sample acf0 = acf(0), win0 = bsWinAcf[0];
+		for (int t = tauMin - 1; t <= tauMax + 1; ++t) {
+			Sample wr = bsWinAcf[t]/win0;
+			bsNorm[t] = (acf0 > 0 && wr > Sample(0.05)) ? acf(t)/acf0/wr : 0;
+		}
+		Sample bestR = 0;
+		for (int t = tauMin; t <= tauMax; ++t) bestR = std::max(bestR, bsNorm[t]);
+		int bestT = 0;
+		for (int t = tauMin; t <= tauMax; ++t) {
+			Sample r = bsNorm[t];
+			if (r >= bestR*Sample(0.9) && r >= bsNorm[t - 1] && r >= bsNorm[t + 1]) {
+				bestT = t;
+				break;
+			}
+		}
+		bool voiced = bestT > 0 && bestR > Sample(0.4);
+		Sample period = voiced ? Sample(bestT) : 1/f0Default; // non intonato: ordine moderato
+		int order = std::max(4, std::min(M - 1, int(std::floor(period*Sample(0.5)))));
+
+		int halfWin = std::max(1, int(std::round(stft.fftSamples()/period/pool*Sample(0.5))));
+		int prevPeak = -1;
+		for (int j = 0; j < M; ++j) {
+			bool isPeak = true;
+			for (int i = std::max(0, j - halfWin); i <= std::min(M - 1, j + halfWin) && isPeak; ++i) {
+				if (bsLog[i] > bsLog[j] || (bsLog[i] == bsLog[j] && i < j)) isPeak = false;
+			}
+			if (!isPeak) continue;
+			if (prevPeak < 0) {
+				for (int i = 0; i <= j; ++i) bsFloor[i] = bsLog[j];
+			} else {
+				for (int i = prevPeak + 1; i <= j; ++i) {
+					Sample r = Sample(i - prevPeak)/(j - prevPeak);
+					bsFloor[i] = bsLog[prevPeak] + (bsLog[j] - bsLog[prevPeak])*r;
+				}
+			}
+			prevPeak = j;
+		}
+		if (prevPeak < 0) prevPeak = 0;
+		for (int i = prevPeak + 1; i < M; ++i) bsFloor[i] = bsLog[prevPeak];
+		for (int j = 0; j < M; ++j) bsWork[j] = bsFloor[j] = std::max(bsFloor[j], bsLog[j]);
+		for (int iter = 0; iter < bsIterations; ++iter) {
+			bsLifter(bsWork, order, bsEnv);
+			for (int j = 0; j < M; ++j) bsWork[j] = std::max(bsFloor[j], bsEnv[j]);
+		}
+		if (voiced) {
+			int j0 = std::max(0, std::min(M - 1, int(std::floor((stft.fftSamples()/period - Sample(0.5))/pool))));
+			for (int j = 0; j < j0; ++j) bsEnv[j] = std::max(bsEnv[j], bsEnv[j0]);
+		}
+		// torna alla risoluzione piena (interpolazione lineare sui centri dei gruppi)
+		for (int b = 0; b < bands + 2; ++b) {
+			Sample x = (b - (pool - 1)*Sample(0.5))/pool;
+			x = std::max<Sample>(0, std::min<Sample>(x, Sample(M - 1)));
+			int j = std::max(0, std::min(int(x), M - 2));
+			Sample f = x - j;
+			Sample v = (M > 1) ? bsEnv[j] + (bsEnv[j + 1] - bsEnv[j])*f : bsEnv[0];
+			formantMetric[b] = std::exp(v);
+		}
+	}
+
 	std::vector<Sample> formantMetric;
 	Sample formantBaseFreq = 0;
 	void updateFormants(size_t step) {
@@ -979,9 +1133,14 @@ private:
 				}
 			}
 
+			if (bsTrueEnvelope) { // Banana Split
+				bsComputeTrueEnvelope();
+				return;
+			}
 			freqEstimate = freqToBand(formantBaseFreq);
 			if (formantBaseFreq <= 0) freqEstimate = estimateFrequency();
 		} else if (step-- == 0) {
+			if (bsTrueEnvelope) return; // Banana Split: inviluppo già calcolato
 			Sample decay = 1 - 1/(freqEstimate*Sample(0.5) + 1);
 			Sample e = 0;
 			for (size_t repeat = 0; repeat < 2; ++repeat) {

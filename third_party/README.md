@@ -10,3 +10,19 @@ include `signalsmith-linear/stft.h`: `native/CMakeLists.txt` aggiunge
 `signalsmith-linear/include` al percorso di inclusione.
 
 Libreria nativa: `python scripts/build_native.py` (CMake) produce `stem_splitter/_native/`.
+
+## Modifiche di Banana Split a Signalsmith Stretch
+
+`signalsmith-stretch.h` è la nostra copia migliorata: ogni modifica è marcata `Banana Split:` nel codice.
+
+1. **Formanti con "true envelope"** (`setFormantTrueEnvelope`, `bsComputeTrueEnvelope`).
+   L'inviluppo originale (peak-hold con decadimento legato a una stima di f0 molto grezza) su voci
+   separate sbaglia spesso f0 e lascia i formanti seguire la tonalità (voce da "chipmunk" a +5,
+   "inscatolata" a −3). Al suo posto: f0 per autocorrelazione (corretta per la finestra),
+   true envelope cepstrale (Röbel & Rodet 2005) di ordine pari a metà periodo, partendo
+   dall'interpolazione tra le armoniche; inviluppo piatto sotto la fondamentale.
+   Attivo solo se chiamato esplicitamente (profilo voce): il resto del motore è invariato.
+
+Fuori dalla libreria (codice nostro, `native/`): `bs_preecho.h` limita il pre-eco dopo i cambi di
+velocità; `bs_stretch.cpp` sceglie la finestra per profilo (batteria 40 ms, voce 70–120 ms secondo
+la tessitura, resto 120 ms).
